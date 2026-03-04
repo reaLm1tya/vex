@@ -1,0 +1,105 @@
+# Сборка IPA для установки через AltStore
+# Запуск: Actions → Build IPA → Run workflow
+#
+# Вариант B (по умолчанию): положите в build-system/fake-codesigning/
+#   certs/ — один .p12,  profiles/ — .mobileprovision. Подробнее: build-system/fake-codesigning/README.md
+#
+# Вариант A (секрет): задайте CODESIGNING_ZIP_BASE64 — base64 zip с папками certs/ и profiles/
+
+name: Build IPA
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-14
+    timeout-minutes: 120
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          fetch-depth: 0
+
+      - name: Prepare code signing
+        id: codesigning
+        run: |
+          CODESIGNING_DIR="$GITHUB_WORKSPACE/build-input/codesigning"
+          mkdir -p "$CODESIGNING_DIR"/{certs,profiles}
+          if [ -n "${{ secrets.CODESIGNING_ZIP_BASE64 }}" ]; then
+            echo "${{ secrets.CODESIGNING_ZIP_BASE64 }}" | base64 -d > /tmp/codesigning.zip
+            unzip -o /tmp/codesigning.zip -d "$CODESIGNING_DIR"
+            rm /tmp/codesigning.zip
+            if [ ! -d "$CODESIGNING_DIR/certs" ] && [ -d "$CODESIGNING_DIR" ]; then
+              SUBDIR=$(find "$CODESIGNING_DIR" -type d -name certs | head -1)
+              [ -n "$SUBDIR" ] && CODESIGNING_DIR=$(dirname "$SUBDIR")
+            fi
+            echo "path=$CODESIGNING_DIR" >> $GITHUB_OUTPUT
+            echo "has_signing=true" >> $GITHUB_OUTPUT
+          elif [ -d "build-system/fake-codesigning" ]; then
+            echo "path=build-system/fake-codesigning" >> $GITHUB_OUTPUT
+            echo "has_signing=true" >> $GITHUB_OUTPUT
+          else
+            echo "path=" >> $GITHUB_OUTPUT
+            echo "has_signing=false" >> $GITHUB_OUTPUT
+          fi
+
+      - name: Set Xcode
+        run: |
+          if [ -f versions.json ]; then
+            XCODE_VER=$(python3 -c "import json; print(json.load(open('versions.json'))['xcode'])")
+            if [ -d "/Applications/Xcode_${XCODE_VER}.app" ]; then
+              sudo xcode-select -s "/Applications/Xcode_${XCODE_VER}.app/Contents/Developer"
+            fi
+          fi
+          xcodebuild -version
+
+      - name: Download Apple WWDRCA (if missing)
+        run: |
+          if [ ! -f build-system/AppleWWDRCAG3.cer ]; then
+            mkdir -p build-system
+            curl -sSL "https://www.apple.com/certificateauthority/AppleWWDRCAG3.cer" -o build-system/AppleWWDRCAG3.cer
+          fi
+
+      - name: Build IPA
+        env:
+          CODESIGNING_PATH: ${{ steps.codesigning.outputs.path }}
+        run: |
+          if [ "${{ steps.codesigning.outputs.has_signing }}" != "true" ]; then
+            echo "::error::No code signing. Add CODESIGNING_ZIP_BASE64 secret or build-system/fake-codesigning (see workflow comments)."
+            exit 1
+          fi
+          BUILD_NUMBER=$(($(git rev-list --count HEAD) + $(cat build_number_offset)))
+          if [ -d "$CODESIGNING_PATH/certs" ] && [ -n "$(ls -A $CODESIGNING_PATH/certs 2>/dev/null)" ]; then
+            python3 build-system/Make/ImportCertificates.py --path "$CODESIGNING_PATH/certs"
+          fi
+          python3 -u build-system/Make/Make.py build \
+            --configurationPath=build-system/appcenter-configuration.json \
+            --codesigningInformationPath="$CODESIGNING_PATH" \
+            --configuration=release_arm64 \
+            --buildNumber="$BUILD_NUMBER" \
+            --outputBuildArtifactsPath=build/artifacts
+
+      - name: Ensure IPA and prepare artifact
+        run: |
+          if [ -f build/artifacts/Swiftgram.ipa ]; then
+            cp build/artifacts/Swiftgram.ipa build/artifacts/Telegram.ipa
+          fi
+          if [ ! -f build/artifacts/Telegram.ipa ]; then
+            for f in bazel-out/applebin_ios-ios_arm*-opt-ST-*/bin/Telegram/Telegram.ipa; do
+              [ -f "$f" ] && mkdir -p build/artifacts && cp "$f" build/artifacts/Telegram.ipa && break
+            done
+          fi
+          if [ ! -f build/artifacts/Telegram.ipa ]; then
+            echo "::error::IPA was not produced. Check build logs."
+            exit 1
+          fi
+          ls -la build/artifacts/
+
+      - name: Upload IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: Telegram-IPA
+          path: build/artifacts/Telegram.ipa
